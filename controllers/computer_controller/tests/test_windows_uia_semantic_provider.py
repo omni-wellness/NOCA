@@ -1625,6 +1625,96 @@ class ComtypesUiaBackendTests(unittest.TestCase):
             backend.resolve_root(semantic_root(), 10_000_000_000)
         self.assertEqual(unknown.exception.code, AxWorkerErrorCode.ROOT_NOT_FOUND)
 
+    def test_one_reading_answers_as_separate_calls_do_in_one_round_trip(self):
+        trips: list[str] = []
+        requested: list[str] = []
+        properties = {
+            "RuntimeId": (42, 7), "ControlType": 50004, "Name": "Note", "HelpText": "",
+            "AutomationId": "note", "ClassName": "Edit", "NativeWindowHandle": 0,
+            "ProcessId": 1234, "IsEnabled": True, "IsKeyboardFocusable": True,
+            "HasKeyboardFocus": False, "IsOffscreen": False, "IsPassword": False,
+            "IsValuePatternAvailable": True, "ValueValue": "Seen today",
+            "ValueIsReadOnly": False,
+        }  # fmt: skip
+
+        class Module:
+            """Property ids are their own names here; pattern ids the pattern's."""
+
+            def __getattr__(self, name: str) -> object:
+                return name.removeprefix("UIA_").removesuffix("PropertyId")
+
+        class Value:
+            def __getattr__(self, name: str) -> object:
+                if name == "QueryInterface":
+                    return lambda _interface: self
+                trips.append(name)
+                return properties["Value" + name.removeprefix("Current")]
+
+        class Element:
+            def __getattr__(self, name: str) -> object:
+                if not name.startswith("Current"):
+                    raise AttributeError(name)
+                trips.append(name)
+                if name == "CurrentBoundingRectangle":
+                    return (1, 2, 3, 4)
+                return properties[name.removeprefix("Current")]
+
+            def GetRuntimeId(self) -> object:
+                trips.append("GetRuntimeId")
+                return properties["RuntimeId"]
+
+            def GetCurrentPattern(self, identifier: str) -> object:
+                trips.append(identifier)
+                return Value() if identifier == "ValuePatternId" else None
+
+        class Cached:
+            CachedBoundingRectangle = (1, 2, 3, 4)
+
+            def GetCachedPropertyValue(self, name: str) -> object:
+                return properties.get(name, False)
+
+        class CachingElement(Element):
+            def BuildUpdatedCache(self, request: object) -> object:
+                trips.append("BuildUpdatedCache")
+                return Cached()
+
+        class Request:
+            def AddProperty(self, identifier: str) -> None:
+                requested.append(identifier)
+
+        class Automation:
+            def CreateCacheRequest(self) -> object:
+                return Request()
+
+        def read(element: object) -> tuple[object, ...]:
+            backend = self.backend()
+            backend._automation = Automation()
+            backend._uia_module = Module()
+            deadline = 10_000_000_000
+            trips.clear()
+            with backend.one_reading(element, deadline, patterns=True):
+                answers = (
+                    backend.info(element, deadline),
+                    backend.patterns(element, deadline),
+                    backend.text(element, 4, deadline),
+                    backend.value(element, deadline),
+                    backend.pattern_read_only(element, UiaPattern.VALUE, deadline),
+                )
+            inside = list(trips)
+            # Afterwards the element is asked again: an action must see it live.
+            backend.info(element, deadline)
+            self.assertIn("CurrentName", trips[len(inside) :])
+            return (*answers, inside)
+
+        *separate, many = read(Element())
+        *together, one = read(CachingElement())
+        self.assertEqual(together, separate)
+        self.assertEqual(one[0], "BuildUpdatedCache")
+        self.assertLess(len(one), 10)
+        self.assertGreater(len(many), 20)
+        # The value may belong to a password box, so it is never in the request.
+        self.assertFalse([name for name in requested if name.endswith("ValueValue")])
+
     def test_enumeration_marks_foreground_root_active_when_descendant_has_focus(self):
         class Element:
             def __init__(

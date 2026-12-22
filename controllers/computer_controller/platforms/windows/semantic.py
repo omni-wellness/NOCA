@@ -1,5 +1,8 @@
 """Worker-local Windows UI Automation translation for the P1-07 protocol."""
 
+# Modified by Omni Wellness, December 2026: an element's properties are read in one
+# request instead of one each. Based on NVIDIA NOCA 1bcba60; see NOTICE.
+
 from __future__ import annotations
 
 import ctypes
@@ -12,7 +15,8 @@ import sys
 import threading
 import time
 from collections import OrderedDict, deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from types import MappingProxyType
@@ -100,6 +104,18 @@ class UiaPattern(str, Enum):
     RANGE_VALUE = "range_value"
     SCROLL = "scroll"
 
+
+_PATTERN_NAMES = MappingProxyType(
+    {
+        UiaPattern.INVOKE: "Invoke",
+        UiaPattern.TOGGLE: "Toggle",
+        UiaPattern.SELECTION_ITEM: "SelectionItem",
+        UiaPattern.EXPAND_COLLAPSE: "ExpandCollapse",
+        UiaPattern.VALUE: "Value",
+        UiaPattern.RANGE_VALUE: "RangeValue",
+        UiaPattern.SCROLL: "Scroll",
+    }
+)
 
 _PROTECTED_VALUE_MUTATIONS = frozenset(
     {
@@ -309,8 +325,50 @@ def _windows_foreground_window() -> int | None:
         return None
 
 
+_BASIC_PROPERTIES = (
+    "ControlType",
+    "BoundingRectangle",
+    "Name",
+    "HelpText",
+    "AutomationId",
+    "ClassName",
+    "NativeWindowHandle",
+    "ProcessId",
+    "IsEnabled",
+    "IsKeyboardFocusable",
+    "HasKeyboardFocus",
+    "IsOffscreen",
+    "IsPassword",
+)
+# An element's value is deliberately absent: whether it is a password is learned in
+# the same request, and a protected value is never asked for.
+_PATTERN_PROPERTIES = (
+    "IsInvokePatternAvailable",
+    "IsTogglePatternAvailable",
+    "IsSelectionItemPatternAvailable",
+    "IsExpandCollapsePatternAvailable",
+    "IsValuePatternAvailable",
+    "IsRangeValuePatternAvailable",
+    "IsScrollPatternAvailable",
+    "IsTextPatternAvailable",
+    "ValueIsReadOnly",
+    "RangeValueIsReadOnly",
+    "RangeValueSmallChange",
+    "ToggleToggleState",
+    "SelectionItemIsSelected",
+    "ExpandCollapseExpandCollapseState",
+    "ScrollHorizontallyScrollable",
+    "ScrollVerticallyScrollable",
+)
+
+
 class ComtypesUiaBackend:
     """Lazy, single-MTA comtypes binding for worker-side Windows UIA calls."""
+
+    # One element's properties as one cross-process request returned them. Set
+    # only by ``one_reading`` and only while that element is being read.
+    _reading: tuple[object, object] | None = None
+    _requests: dict[bool, object] | None = None
 
     def __init__(
         self,
@@ -453,7 +511,8 @@ class ComtypesUiaBackend:
 
         for element in self._top_level_elements(desktop, deadline_ns):
             try:
-                info = self.info(element, deadline_ns)
+                with self.one_reading(element, deadline_ns, patterns=False):
+                    info = self.info(element, deadline_ns)
             except WindowsUiaNativeError as exc:
                 if exc.code == AxWorkerErrorCode.ELEMENT_NOT_FOUND:
                     continue
@@ -501,6 +560,83 @@ class ComtypesUiaBackend:
         )
         return tuple(roots)
 
+    @contextmanager
+    def one_reading(
+        self, element: object, deadline_ns: int, *, patterns: bool
+    ) -> Iterator[None]:
+        """Read ``element``'s properties in one request for the calls made inside.
+
+        Every ``Current...`` property is a round trip to the process that owns the
+        element. A node needs about forty of them and a desktop has a hundred
+        windows, so the round trips, not UI Automation, were what took the time.
+        ``BuildUpdatedCache`` asks for the same live values together. Where it is
+        unavailable or refused, the calls inside read one by one as before. An
+        action never runs inside a reading: it always sees the element as it is.
+        """
+
+        reading = None
+        build = getattr(element, "BuildUpdatedCache", None)
+        if build is not None:
+            try:
+                request = self._cache_request(patterns, deadline_ns)
+                cached = self._call(
+                    "build_updated_cache", deadline_ns, lambda: build(request)
+                )
+                reading = (element, cached) if cached else None
+            except WindowsUiaNativeError as exc:
+                if exc.code in {
+                    AxWorkerErrorCode.DEADLINE_EXCEEDED,
+                    AxWorkerErrorCode.PROVIDER_UNAVAILABLE,
+                    AxWorkerErrorCode.ELEMENT_NOT_FOUND,
+                }:
+                    raise
+        previous, self._reading = self._reading, reading
+        try:
+            yield
+        finally:
+            self._reading = previous
+
+    def _cache_request(self, patterns: bool, deadline_ns: int) -> object:
+        if self._requests is None:
+            self._requests = {}
+        if patterns not in self._requests:
+            request = self._call(
+                "create_cache_request",
+                deadline_ns,
+                lambda: self._automation.CreateCacheRequest(),
+            )
+            names = ("RuntimeId", *_BASIC_PROPERTIES)
+            for name in names + (_PATTERN_PROPERTIES if patterns else ()):
+                identifier = getattr(self._uia_module, f"UIA_{name}PropertyId")
+                self._call(
+                    "add_cached_property",
+                    deadline_ns,
+                    lambda identifier=identifier: request.AddProperty(identifier),
+                )
+            self._requests[patterns] = request
+        return self._requests[patterns]
+
+    def _read_together(
+        self, element: object, name: str, deadline_ns: int
+    ) -> tuple[bool, object]:
+        """``(True, value)`` when ``name`` is part of the reading in progress."""
+
+        if self._reading is None or self._reading[0] is not element:
+            return False, None
+        cached = self._reading[1]
+        try:
+            return True, self._call(
+                f"cached_{name.lower()}",
+                deadline_ns,
+                lambda: cached.GetCachedPropertyValue(
+                    getattr(self._uia_module, f"UIA_{name}PropertyId")
+                ),
+            )
+        except WindowsUiaNativeError as exc:
+            if exc.code == AxWorkerErrorCode.DEADLINE_EXCEEDED:
+                raise
+            return False, None
+
     def _top_level_elements(
         self, desktop: object, deadline_ns: int
     ) -> tuple[object, ...]:
@@ -545,6 +681,22 @@ class ComtypesUiaBackend:
         required = object()
 
         def current(name: str, fallback: object = required) -> object:
+            # A rectangle is a structure on the element and an array in a cache.
+            if name != "BoundingRectangle":
+                found, value = self._read_together(element, name, deadline_ns)
+                if found:
+                    return value
+            elif self._reading is not None and self._reading[0] is element:
+                cached = self._reading[1]
+                try:
+                    return self._call(
+                        "cached_boundingrectangle",
+                        deadline_ns,
+                        lambda: cached.CachedBoundingRectangle,
+                    )
+                except WindowsUiaNativeError as exc:
+                    if exc.code == AxWorkerErrorCode.DEADLINE_EXCEEDED:
+                        raise
             try:
                 return self._call(
                     f"current_{name.lower()}",
@@ -571,9 +723,13 @@ class ComtypesUiaBackend:
         bounds = _bounds_tuple(bounds_value)
         runtime_id: tuple[int, ...] = ()
         try:
-            raw_runtime_id = self._call(
-                "get_runtime_id", deadline_ns, element.GetRuntimeId
+            found, raw_runtime_id = self._read_together(
+                element, "RuntimeId", deadline_ns
             )
+            if not found or not raw_runtime_id:
+                raw_runtime_id = self._call(
+                    "get_runtime_id", deadline_ns, element.GetRuntimeId
+                )
             runtime_id = tuple(int(item) for item in raw_runtime_id[:64])
         except (TypeError, ValueError, WindowsUiaNativeError):
             runtime_id = ()
@@ -612,15 +768,30 @@ class ComtypesUiaBackend:
     def patterns(self, element: object, deadline_ns: int) -> frozenset[UiaPattern]:
         found = set()
         for pattern in UiaPattern:
-            if self._pattern(element, pattern, deadline_ns, optional=True) is not None:
+            if self._supports(element, pattern, deadline_ns):
                 found.add(pattern)
         return frozenset(found)
+
+    def _supports(
+        self, element: object, pattern: UiaPattern, deadline_ns: int
+    ) -> bool:
+        together, available = self._read_together(
+            element, f"Is{_PATTERN_NAMES[pattern]}PatternAvailable", deadline_ns
+        )
+        if together:
+            return available is True
+        return self._pattern(element, pattern, deadline_ns, optional=True) is not None
 
     def pattern_read_only(
         self, element: object, pattern: UiaPattern, deadline_ns: int
     ) -> bool:
         if pattern not in {UiaPattern.VALUE, UiaPattern.RANGE_VALUE}:
             return False
+        together, read_only = self._read_together(
+            element, f"{_PATTERN_NAMES[pattern]}IsReadOnly", deadline_ns
+        )
+        if together and isinstance(read_only, bool):
+            return read_only
         native = self._pattern(element, pattern, deadline_ns)
         return bool(
             self._call(
@@ -631,6 +802,12 @@ class ComtypesUiaBackend:
         )
 
     def text(self, element: object, limit: int, deadline_ns: int) -> UiaTextValue:
+        together, has_text = self._read_together(
+            element, "IsTextPatternAvailable", deadline_ns
+        )
+        if together and has_text is not True:
+            if not self._supports(element, UiaPattern.VALUE, deadline_ns):
+                return UiaTextValue(supported=False)
         text_pattern = self._pattern(
             element, UiaPattern.VALUE, deadline_ns, optional=True
         )
@@ -661,6 +838,14 @@ class ComtypesUiaBackend:
         )
 
     def value(self, element: object, deadline_ns: int) -> object:
+        together, _ = self._read_together(
+            element, "IsValuePatternAvailable", deadline_ns
+        )
+        if together and not any(
+            self._supports(element, pattern, deadline_ns)
+            for pattern in (UiaPattern.RANGE_VALUE, UiaPattern.VALUE)
+        ):
+            return None
         range_pattern = self._pattern(
             element, UiaPattern.RANGE_VALUE, deadline_ns, optional=True
         )
@@ -680,6 +865,21 @@ class ComtypesUiaBackend:
     def pattern_state(
         self, element: object, pattern: UiaPattern, deadline_ns: int
     ) -> object:
+        names = {
+            UiaPattern.TOGGLE: ("ToggleToggleState",),
+            UiaPattern.SELECTION_ITEM: ("SelectionItemIsSelected",),
+            UiaPattern.EXPAND_COLLAPSE: ("ExpandCollapseExpandCollapseState",),
+            UiaPattern.RANGE_VALUE: ("RangeValueSmallChange",),
+            UiaPattern.SCROLL: (
+                "ScrollHorizontallyScrollable",
+                "ScrollVerticallyScrollable",
+            ),
+        }.get(pattern, ())
+        together = [self._read_together(element, name, deadline_ns) for name in names]
+        if together and all(found for found, _ in together):
+            if pattern == UiaPattern.SCROLL:
+                return tuple(bool(value) for _, value in together)
+            return together[0][1]
         native = self._pattern(element, pattern, deadline_ns)
         attribute = {
             UiaPattern.TOGGLE: "CurrentToggleState",
@@ -872,15 +1072,7 @@ class ComtypesUiaBackend:
     ) -> object | None:
         return self._pattern_by_name(
             element,
-            {
-                UiaPattern.INVOKE: "Invoke",
-                UiaPattern.TOGGLE: "Toggle",
-                UiaPattern.SELECTION_ITEM: "SelectionItem",
-                UiaPattern.EXPAND_COLLAPSE: "ExpandCollapse",
-                UiaPattern.VALUE: "Value",
-                UiaPattern.RANGE_VALUE: "RangeValue",
-                UiaPattern.SCROLL: "Scroll",
-            }[pattern],
+            _PATTERN_NAMES[pattern],
             deadline_ns,
             optional=optional,
         )
@@ -1403,6 +1595,20 @@ class WindowsUiaSemanticWorker:
         )
 
     def _read_node(
+        self,
+        native: object,
+        parent: int | None,
+        path: tuple[int, ...],
+        payload: AxObserveSemanticPayload,
+        deadline_ns: int,
+    ) -> tuple[_NodeDraft, bool]:
+        one_reading = getattr(self._backend, "one_reading", None)
+        if one_reading is None:
+            return self._read_node_fields(native, parent, path, payload, deadline_ns)
+        with one_reading(native, deadline_ns, patterns=True):
+            return self._read_node_fields(native, parent, path, payload, deadline_ns)
+
+    def _read_node_fields(
         self,
         native: object,
         parent: int | None,
