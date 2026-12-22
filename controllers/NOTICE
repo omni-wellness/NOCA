@@ -5,5 +5,5 @@ NVIDIA-authored source is licensed under the Apache License, Version 2.0.
 Third-party components retain their own terms. See THIRD_PARTY_NOTICES.md.
 
 This is a modified copy published by Omni Wellness. It is not an NVIDIA release and
-is not signed or endorsed by NVIDIA. Changed files carry a notice; the change is in
-computer_controller/platforms/windows/semantic.py and its test.
+is not signed or endorsed by NVIDIA. Changed files carry a notice; the changes are in
+computer_controller/platforms/windows/semantic.py and computer_controller/services/http_surface.py.

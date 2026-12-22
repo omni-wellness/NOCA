@@ -42,6 +42,7 @@ from computer_controller.contracts.scalars import Lane, LeaseMode, RootKind
 from computer_controller.contracts.states import (
     ActiveWindowScope,
     DesktopScope,
+    RootScope,
     SemanticObserveRequest,
     VisualCaptureQuery,
 )
@@ -58,7 +59,7 @@ from computer_controller.services.http_surface import (
     HttpSurfaceRefusal,
     Phase1HttpApplicationService,
 )
-from computer_controller.services.root_discovery import RootNotFoundError
+from computer_controller.services.root_discovery import RootGoneError, RootNotFoundError
 from computer_controller.main import app
 
 
@@ -528,6 +529,29 @@ class HttpRootRefreshTests(unittest.TestCase):
 
         query = service._refresh_roots.call_args.args[0]
         self.assertTrue(query.include_transient)
+
+    def test_reading_a_window_lists_its_process_and_everything_only_on_failure(self):
+        semantic, observed = mock.Mock(), object()
+        service, roots = self._service(semantic_service=semantic)
+        roots.require_live.return_value.descriptor.pid = 1234
+        service._refresh_roots = mock.Mock(return_value={"semantic-http-test"})
+        service._semantic_root = mock.Mock(return_value=mock.Mock())
+
+        def read(*answers):
+            semantic.observe.side_effect = answers
+            service._refresh_roots.reset_mock()
+            answer = service.semantic_observe(
+                SemanticObserveRequest(scope=RootScope(type="root", root_id="root_" + "a" * 24)),
+                principal_hash="0" * 16,
+                absolute_deadline_monotonic_ns=1_000,
+                cancellation=mock.Mock(),
+            )
+            self.assertIs(answer, observed)
+            pids = [call.args[0].pid for call in service._refresh_roots.call_args_list]
+            return [pid if isinstance(pid, int) else None for pid in pids]
+
+        self.assertEqual(read(observed), [1234])
+        self.assertEqual(read(RootGoneError(roots.require_live.return_value), observed), [1234, None])
 
     def test_visual_capture_refresh_includes_transient_roots(self):
         service, _ = self._service(visual_adapter=mock.Mock())

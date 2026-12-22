@@ -1832,6 +1832,27 @@ class ComtypesUiaBackendTests(unittest.TestCase):
         self.assertEqual(active_windows, {"window:100"})
         self.assertEqual(walker_calls, ["first", "next", "next", "next"] * 2)
 
+        # With the system's own list of a process's windows, the desktop is not walked.
+        walked = backend.enumerate_roots(
+            pid=1234, include_transient=True, deadline_ns=10_000_000_000
+        )
+        walker_calls.clear()
+        Automation.ElementFromHandle = staticmethod(
+            lambda handle: {100: window, 200: dialog}.get(handle)
+        )
+        backend._process_windows = lambda pid: (100, 200, 999) if pid == 1234 else ()
+        listed = backend.enumerate_roots(
+            pid=1234, include_transient=True, deadline_ns=10_000_000_000
+        )
+        self.assertEqual((listed, walker_calls), (walked, []))
+        # A shell surface is in the walk only.
+        self.assertTrue(
+            backend.enumerate_roots(
+                pid=5678, include_transient=True, deadline_ns=10_000_000_000
+            )
+        )
+        self.assertTrue(walker_calls)
+
     def test_root_walker_rejects_capacity_without_unbounded_materialization(self):
         class Walker:
             first_calls = 0

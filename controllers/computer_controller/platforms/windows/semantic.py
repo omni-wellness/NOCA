@@ -1,7 +1,7 @@
 """Worker-local Windows UI Automation translation for the P1-07 protocol."""
 
 # Modified by Omni Wellness, December 2026: an element's properties are read in one
-# request instead of one each. Based on NVIDIA NOCA 1bcba60; see NOTICE.
+# request instead of one each, and one process's windows are listed directly. Based on NVIDIA NOCA 1bcba60; see NOTICE.
 
 from __future__ import annotations
 
@@ -84,6 +84,7 @@ WINDOWS_UIA_PROVIDER = "windows_uia"
 WINDOWS_UIA_LOOKS_MAX = 8
 _MAX_NATIVE_CHILDREN = 10_000
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_DWMWA_CLOAKED = 14
 _WINDOWS_TO_UNIX_EPOCH_100NS = 116_444_736_000_000_000
 _E_NOINTERFACE = 0x80004002
 _E_ACCESSDENIED = 0x80070005
@@ -262,6 +263,47 @@ class _FileTime(ctypes.Structure):
     _fields_ = (("low", ctypes.c_uint32), ("high", ctypes.c_uint32))
 
 
+def _windows_process_windows(pid: int) -> tuple[int, ...]:
+    """Return a process's visible top-level windows, front to back.
+
+    UI Automation's own walk of the desktop answers the same windows in the same
+    order, but looks at every hidden one on the way: 430 ms against 1 ms on a
+    desktop with 11 windows and 266 handles. It also has a few shell surfaces that
+    ``EnumWindows`` leaves out, so an empty answer here is not a final one.
+    """
+
+    if platform.system() != "Windows":
+        return ()
+    user32 = ctypes.WinDLL("user32")
+    dwmapi = ctypes.WinDLL("dwmapi")
+    handle_type, dword = ctypes.c_void_p, ctypes.c_uint32
+    collector = ctypes.WINFUNCTYPE(ctypes.c_int, handle_type, ctypes.c_ssize_t)
+    user32.EnumWindows.argtypes = (collector, ctypes.c_ssize_t)
+    user32.IsWindowVisible.argtypes = (handle_type,)
+    user32.GetWindowThreadProcessId.argtypes = (handle_type, ctypes.POINTER(dword))
+    dwmapi.DwmGetWindowAttribute.argtypes = (
+        handle_type,
+        dword,
+        handle_type,
+        dword,
+    )
+    found: list[int] = []
+
+    def collect(handle: int | None, _data: int) -> int:
+        owner, cloaked = dword(), dword()
+        user32.GetWindowThreadProcessId(handle, ctypes.byref(owner))
+        if handle and owner.value == pid and user32.IsWindowVisible(handle):
+            dwmapi.DwmGetWindowAttribute(
+                handle, _DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked)
+            )
+            if not cloaked.value:
+                found.append(handle)
+        return len(found) < _MAX_NATIVE_CHILDREN
+
+    user32.EnumWindows(collector(collect), 0)
+    return tuple(found)
+
+
 def _windows_process_generation(
     pid: int,
     *,
@@ -369,6 +411,9 @@ class ComtypesUiaBackend:
     # only by ``one_reading`` and only while that element is being read.
     _reading: tuple[object, object] | None = None
     _requests: dict[bool, object] | None = None
+    _process_windows: Callable[[int], tuple[int, ...]] = staticmethod(
+        _windows_process_windows
+    )
 
     def __init__(
         self,
@@ -509,7 +554,8 @@ class ComtypesUiaBackend:
                 values["bounds"] = bounds
             roots.append(NativeRootDescriptor(**values))
 
-        for element in self._top_level_elements(desktop, deadline_ns):
+        elements = () if pid is None else self._elements_of(pid, deadline_ns)
+        for element in elements or self._top_level_elements(desktop, deadline_ns):
             try:
                 with self.one_reading(element, deadline_ns, patterns=False):
                     info = self.info(element, deadline_ns)
@@ -636,6 +682,23 @@ class ComtypesUiaBackend:
             if exc.code == AxWorkerErrorCode.DEADLINE_EXCEEDED:
                 raise
             return False, None
+
+    def _elements_of(self, pid: int, deadline_ns: int) -> tuple[object, ...]:
+        elements = []
+        for handle in self._process_windows(pid):
+            try:
+                element = self._call(
+                    "element_from_handle",
+                    deadline_ns,
+                    lambda handle=handle: self._automation.ElementFromHandle(handle),
+                )
+            except WindowsUiaNativeError as exc:
+                if exc.code == AxWorkerErrorCode.DEADLINE_EXCEEDED:
+                    raise
+                continue  # It closed since it was listed.
+            if element:
+                elements.append(element)
+        return tuple(elements)
 
     def _top_level_elements(
         self, desktop: object, deadline_ns: int

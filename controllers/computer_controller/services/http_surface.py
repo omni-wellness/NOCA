@@ -1,7 +1,10 @@
 """Transport-independent application service for the Phase 1 HTTP surface."""
 
+# Modified by Omni Wellness, December 2026: reading a window lists its own process first.
+
 from __future__ import annotations
 
+import contextlib
 import logging
 
 from computer_controller.contracts.adapters import (
@@ -164,6 +167,27 @@ class Phase1HttpApplicationService:
     ):
         if self._semantic is None or self._semantic_provider is None:
             raise HttpCapabilityUnavailable("semantic_observe", "unavailable")
+        pid = self._scoped_pid(request, principal_hash)
+        if pid is not None:
+            # Only the window's own process is listed again. Whatever goes wrong is
+            # answered from a whole listing below, so a closed window still reads as gone.
+            with contextlib.suppress(
+                HttpSurfaceError, RootNotFoundError, RootGoneError,
+                SemanticObservationRefused, SemanticWorkerFailure,
+            ):  # fmt: skip
+                self._refresh_roots(
+                    RootQuery(include_transient=True, limit=500, pid=pid),
+                    principal_hash=principal_hash,
+                    absolute_deadline_monotonic_ns=absolute_deadline_monotonic_ns,
+                    cancellation=cancellation,
+                )
+                return self._semantic.observe(
+                    request,
+                    root=self._semantic_root(request, principal_hash),
+                    principal_hash=principal_hash,
+                    absolute_deadline_monotonic_ns=absolute_deadline_monotonic_ns,
+                    cancellation=cancellation,
+                )
         refreshed = self._refresh_roots(
             RootQuery(include_transient=True, limit=500),
             principal_hash=principal_hash,
@@ -494,6 +518,20 @@ class Phase1HttpApplicationService:
         if not refreshed:
             raise HttpCapabilityUnavailable("root_discovery", "unavailable")
         return frozenset(refreshed)
+
+    def _scoped_pid(
+        self, request: SemanticObserveRequest, principal_hash: str
+    ) -> int | None:
+        if not isinstance(request.scope, RootScope):
+            return None
+        try:
+            record = self._roots.require_live(
+                request.scope.root_id, principal_hash=principal_hash
+            )
+        except (RootNotFoundError, RootGoneError):
+            return None
+        pid = record.descriptor.pid
+        return None if isinstance(pid, UnsetType) else pid
 
     def _semantic_root(
         self,
