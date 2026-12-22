@@ -1,5 +1,7 @@
 """Authoritative Phase 1 action transaction coordinator."""
 
+# Modified by Omni Wellness, December 2026: a caller can do without the successor.
+
 from __future__ import annotations
 
 import logging
@@ -1770,7 +1772,7 @@ def _validate_accepted_plan(plan: TransactionExecutionPlan) -> None:
             raise ValueError("Phase 1 does not execute verifier jobs")
         policy = action_plan.successor_policy
         final = index == len(plan.actions) - 1
-        if policy.create != final or policy.lane != header.lane or policy.include_diff:
+        if (policy.create and not final) or policy.lane != header.lane or policy.include_diff:
             raise ValueError("successor policy differs from the Phase 1 boundary")
 
         action = action_plan.normalized_action

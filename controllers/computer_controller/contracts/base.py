@@ -1,5 +1,7 @@
 """Strict model base and omitted-field support."""
 
+# Modified by Omni Wellness, December 2026: plain values are not examined further.
+
 from __future__ import annotations
 
 import base64
@@ -240,9 +242,15 @@ class StrictModel(BaseModel):
             raise TypeError("contract model did not serialize to an object")
         return value
 
+_PLAIN = frozenset({str, int, float, bool, type(None)})
+
+
 def wire_value(value: object) -> object:
     """Convert contract values to JSON-compatible data while omitting UNSET."""
 
+    # Most of a window's state is plain values; the checks below are slow and change none of them.
+    if type(value) in _PLAIN:
+        return value
     if value is UNSET:
         return UNSET
     if isinstance(value, BaseModel):

@@ -696,6 +696,11 @@
             "pattern": "^state_[A-Za-z0-9_-]{4,122}$",
             "title": "State Id",
             "type": "string"
+          },
+          "successor": {
+            "default": true,
+            "title": "Successor",
+            "type": "boolean"
           }
         },
         "required": [

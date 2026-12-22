@@ -1551,6 +1551,12 @@ class CoordinatorTests(unittest.TestCase):
         self.assertNotIn("release_physical_token", methods)
 
     def test_real_semantic_store_scheduler_two_actions_and_successor_leave_no_owner(self):
+        self._two_semantic_actions(successor=True)
+
+    def test_a_caller_that_looks_for_itself_gets_no_successor_and_the_root_is_not_read(self):
+        self._two_semantic_actions(successor=False)
+
+    def _two_semantic_actions(self, *, successor):
         fixture = SemanticFixture(
             tree=build_ax_tree(
                 [build_ax_node(0, states=("enabled", "visible"))]
@@ -1609,7 +1615,9 @@ class CoordinatorTests(unittest.TestCase):
                     target=SemanticRefTarget(ref="@e1"),
                 ),
             ],
+            successor=successor,
         )
+        before = len(fixture.worker.requests)
         cancellation = ManualCancellation(
             "cancel_semantic_coordinator_integration",
             clock=fixture.clock,
@@ -1638,11 +1646,18 @@ class CoordinatorTests(unittest.TestCase):
             fixture.scheduler.current_epoch(fixture.resource_key),
             2,
         )
-        successor = result.data.final_successor
-        self.assertEqual(successor.lane, Lane.SEMANTIC)
-        self.assertEqual(successor.predecessor_state_id, base_state.header.state_id)
+        commands = [item.command.value for item in fixture.worker.requests[before:]]
         relations = fixture.store.relations_from(base_state.header.state_id)
-        self.assertEqual([item.successor_state_id for item in relations], [successor.state_id])
+        final = result.data.final_successor
+        if successor:
+            self.assertEqual(final.lane, Lane.SEMANTIC)
+            self.assertEqual(final.predecessor_state_id, base_state.header.state_id)
+            self.assertEqual([item.successor_state_id for item in relations], [final.state_id])
+        else:
+            self.assertIsInstance(final, UnsetType)
+            self.assertEqual(list(relations), [])
+            self.assertEqual(commands, ['resolve_target', 'dispatch_semantic'] * 2)
+            self.assertEqual(list(result.warnings), [])
         scheduler = fixture.scheduler.snapshot()
         self.assertEqual(scheduler.active_lease_count, 0)
         self.assertEqual(scheduler.physical_token_count, 0)

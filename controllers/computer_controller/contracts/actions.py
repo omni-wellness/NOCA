@@ -1,5 +1,7 @@
 """Complete action union, transaction request, and admission helpers."""
 
+# Modified by Omni Wellness, December 2026: a caller can do without the successor.
+
 from __future__ import annotations
 
 import base64
@@ -313,6 +315,8 @@ class ActionTransactionRequest(StrictModel):
     idempotency_key: Omittable[IdempotencyKey] = Field(default_factory=lambda: UNSET)
     deadline_ms: Annotated[int, Field(ge=100, le=120_000)] = 30_000
     actions: Annotated[list[Action], Field(min_length=1, max_length=20)]
+    # False: the caller takes its own look afterwards, so the root is not collected again before the answer.
+    successor: bool = True
     expect: Omittable[Expectation] = Field(default_factory=lambda: UNSET)
 
     @model_validator(mode="after")

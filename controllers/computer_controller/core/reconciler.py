@@ -1,5 +1,7 @@
 """Phase 1 transaction admission and execution planning."""
 
+# Modified by Omni Wellness, December 2026: a caller can do without the successor.
+
 from __future__ import annotations
 
 import logging
@@ -392,12 +394,12 @@ class StrictReconciler:
             preconditions = self._epoch_preconditions(claims) + preconditions
             final = index == len(request.actions) - 1
             successor_values: dict[str, object] = {
-                "create": final,
+                "create": final and request.successor,
                 "lane": lane,
-                "reason": SuccessorReason.MUTATION if final else SuccessorReason.NONE,
+                "reason": SuccessorReason.MUTATION if final and request.successor else SuccessorReason.NONE,
                 "include_diff": False,
             }
-            if final and isinstance(record, SemanticStateRecord):
+            if final and request.successor and isinstance(record, SemanticStateRecord):
                 successor_values["max_nodes"] = record.collection_request.max_nodes
             action_plans.append(
                 ActionExecutionPlan(
