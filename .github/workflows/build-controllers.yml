@@ -111,6 +111,10 @@ jobs:
     name: Build Windows AMD64 controllers
     runs-on: windows-2025
     timeout-minutes: 180
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     defaults:
       run:
         working-directory: controllers
@@ -146,6 +150,11 @@ jobs:
         run: |
           ./venv/Scripts/python.exe scripts/controller_release.py archive --platform windows --tag "$env:PACKAGE_TAG" --stage artifacts-windows --output build/releases
           if ($LASTEXITCODE -ne 0) { throw 'Controller archive failed' }
+      # Omni Wellness fork: this build has no NVIDIA signature, so GitHub records which commit made it.
+      - name: Attest the archive to this commit
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: controllers/build/releases/*.zip
       - name: Retain controller archive
         uses: actions/upload-artifact@v4
         with:
